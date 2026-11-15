@@ -67,6 +67,23 @@ def calc_aoa(rx1_signal, rx2_signal):
     aoa = np.arccos(np.clip(cos_aoa, -1.0, 1.0))
     return float(np.rad2deg(aoa))
 
+def apply_beamformer(rx1, rx2, delta_phase_target, null_interference=True):
+    # Steering vector for the desired signal direction
+    a = np.array([1.0, np.exp(1j * delta_phase_target)])
+    X = np.vstack([rx1, rx2])
+    
+    if not null_interference:
+        # Standard Delay-and-Sum (maximizes gain toward satellite)
+        w = a / 2.0
+    else:
+        # Adaptive MVDR Null-Steering (places a deep null on the jammer/spoofer)
+        R = (X @ X.conj().T) / X.shape[1]
+        R_inv = np.linalg.inv(R + 1e-18 * np.eye(2))
+        w = (R_inv @ a) / (a.conj().T @ R_inv @ a)
+        
+    # Output is phase-aligned to Antenna 1 (Phase 0)
+    return w.conj().T @ X
+
 # Initialize matching message lengths to prevent truncation errors
 msg_true = "SAT_DATA_TRUE "
 msg_spoof = "SPOOF_SAT_DATA"
@@ -85,6 +102,10 @@ AoA_results = pd.DataFrame(columns=['Angle', 'AoA_Clean', 'AoA_Spoofed', 'AoA_Ja
 ber_clean_hist = []
 ber_spoofed_hist = []
 ber_jammed_hist = []
+rx1_hist = []
+rx2_hist = []
+bf_spoof_hist = []
+bf_jam_hist = []
 
 # Main loop to simulate satellite pass and evaluate AoA and BER metrics
 # Generate signals for clean, spoofed, and jammed scenarios across the satellite elevation angles
@@ -132,11 +153,23 @@ for angle in angles_deg:
     rx1_jam = np.sqrt(rx1_jammer_strength) * jammer_wave * carrier
     rx2_jam = np.sqrt(rx2_jammer_strength) * jammer_wave * np.exp(1j * delta_phase_jam) * carrier
 
+    #bf AoA
+    rx1_bf_spoof = np.sqrt(2.0 * rx1_spoof_strength) * tx_sym_spoof * carrier
+    rx2_bf_spoof = np.sqrt(2.0 * rx2_spoof_strength) * tx_sym_spoof * carrier * np.exp(1j * delta_phase_sat)
+    rx1_bf_jam = np.sqrt(rx1_jammer_strength) * jammer_wave * carrier
+    rx2_bf_jam = np.sqrt(rx2_jammer_strength) * jammer_wave * np.exp(1j * delta_phase_sat) * carrier
+
+
     # Create composite environmental wave mixtures
     rx1_spoofed = rx1_clean + rx1_spoof
     rx2_spoofed = rx2_clean + rx2_spoof
     rx1_jammed = rx1_clean + rx1_jam
     rx2_jammed = rx2_clean + rx2_jam
+
+    rx1_bf_spoof = rx1_clean + rx1_bf_spoof
+    rx2_bf_spoof += rx2_clean
+    rx1_bf_jam += rx1_clean
+    rx2_bf_jam += rx2_clean
 
     # Dynamic Tracking Loop Oscillator Reference Phase Channels
     if rx1_spoof_strength > rx1_signal_strength:
@@ -146,9 +179,12 @@ for angle in angles_deg:
 
     # Calculate spatial Angle of Arrival tracking curves
     aoa_clean = calc_aoa(rx1_clean, rx2_clean)
-    aoa_spoofed = calc_aoa(rx1_spoofed, rx2_spoofed)
-    aoa_jammed = calc_aoa(rx1_jammed, rx2_jammed)
+    #aoa_spoofed = calc_aoa(rx1_spoofed, rx2_spoofed)
+    #aoa_jammed = calc_aoa(rx1_jammed, rx2_jammed)
 
+    aoa_spoofed = calc_aoa(rx1_bf_spoof, rx2_bf_spoof)
+    aoa_jammed = calc_aoa(rx1_bf_jam, rx2_bf_jam)
+    
     # Append results to the DataFrame
     iter_df = pd.DataFrame([{'Angle': angle, 'AoA_Clean': aoa_clean, 'AoA_Spoofed': aoa_spoofed, 'AoA_Jammed': aoa_jammed}])
     AoA_results = pd.concat([AoA_results, iter_df], ignore_index=True)
@@ -178,6 +214,25 @@ for angle in angles_deg:
     # Jammer Stream Check
     err_jammed = np.sum(rx1_jammed_bits != bits_true) + np.sum(rx2_jammed_bits != bits_true)
     ber_jammed_hist.append((err_jammed / total_bits_tested) * 100.0)
+
+    err_rx1 = np.sum(rx1_spoofed_bits != bits_true)
+    err_rx2 = np.sum(rx2_spoofed_bits != bits_true)
+
+    rx1_hist.append((err_rx1 / len(bits_true)) * 100.0)
+    rx2_hist.append((err_rx2 / len(bits_true)) * 100.0)
+
+    # Novel implementation - beamforming the two antennas to null the jammer and recover the spoofed signal
+    rx_jam_beamformed = apply_beamformer(rx1_jammed, rx2_jammed, delta_phase_sat, null_interference=True)
+    rx_spoof_beamformed = apply_beamformer(rx1_spoofed, rx2_spoofed, delta_phase_sat, null_interference=True)
+    # Get BER and AoA of beamformed
+    bits_bf_spoofed = demodulate_signal(rx_spoof_beamformed, carrier, channel_phase=0.0)
+    bits_bf_jammed  = demodulate_signal(rx_jam_beamformed, carrier, channel_phase=0.0)
+
+    err_bf_spoof = np.sum(bits_bf_spoofed != bits_true)
+    bf_spoof_hist.append((err_bf_spoof / total_bits_tested) * 100)
+
+    err_bf_jam = np.sum(bits_bf_jammed != bits_true)
+    bf_jam_hist.append((err_bf_spoof / total_bits_tested) * 100)
 
     # Move the jammer closer to receiver to simulate being mounted on a truck or drone
     # Assuming that the jammer is moving straight at the receiver doesn't change anything interesting
@@ -211,7 +266,10 @@ ber_jam_plot   = np.array(ber_jammed_hist)[:num_steps]
 # --- Subplot Left: Spatial AoA Tracking Trends ---
 plt.subplot(1, 2, 1)
 plt.plot(angles_plot, aoa_clean_plot, color='green', linewidth=2.5, label='Clean Satellite Arc')
-plt.plot(angles_plot, aoa_spoof_masked, color='orange', linestyle='--', linewidth=2, label='Spoofed Track History')
+#plt.plot(angles_plot, aoa_spoof_masked, color='orange', linestyle='--', linewidth=2, label='Spoofed Track History')
+#plt.plot(angles_plot, aoa_jam_plot, color='red', alpha=0.7, label='Jammed Signal Track')
+
+#plt.plot(angles_plot, aoa_spoof_masked, color='orange', linestyle='--', linewidth=2, label='Spoofed Track History')
 plt.plot(angles_plot, aoa_jam_plot, color='red', alpha=0.7, label='Jammed Signal Track')
 
 plt.xlabel('Satellite Elevation Angle (Degrees)', fontsize=11)
@@ -222,9 +280,16 @@ plt.legend(loc='lower left')
 
 # --- Subplot Right: Continuous BER Tracking Trends ---
 plt.subplot(1, 2, 2)
+#plt.plot(angles_plot, ber_clean_plot, color='green', linewidth=2.5, label='Clean Channel BER')
+#plt.plot(angles_plot, ber_spf_plot, color='orange', linestyle='--', linewidth=2, label='Spoofed Channel BER')
+#plt.plot(angles_plot, ber_jam_plot, color='red', alpha=0.8, label='Jammed Channel BER')
+
 plt.plot(angles_plot, ber_clean_plot, color='green', linewidth=2.5, label='Clean Channel BER')
-plt.plot(angles_plot, ber_spf_plot, color='orange', linestyle='--', linewidth=2, label='Spoofed Channel BER')
-plt.plot(angles_plot, ber_jam_plot, color='red', alpha=0.8, label='Jammed Channel BER')
+#plt.plot(angles_plot, np.array(bf_spoof_hist)[:num_steps], color='orange', linestyle='--', linewidth=2, label='Spoofed Channel BER')
+plt.plot(angles_plot, np.array(bf_jam_hist)[:num_steps], color='red', alpha=0.8, label='Jammed Channel BER')
+
+#plt.plot(angles_plot, np.array(rx1_hist)[:num_steps], color='blue', linewidth=2.5, label='Receiver 1 BER')
+#plt.plot(angles_plot, np.array(rx2_hist)[:num_steps], color='purple', linewidth=2.5, label='Receiver 2 BER')
 
 plt.xlabel('Satellite Elevation Angle (Degrees)', fontsize=11)
 plt.ylabel('Bit Error Rate (BER %)', fontsize=11)
