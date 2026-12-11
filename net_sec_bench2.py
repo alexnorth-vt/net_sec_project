@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -46,7 +47,7 @@ def bits_to_text(bits):
         byte_str = ''.join(['1' if b == 1 else '0' for b in byte])
         try:
             chars.append(chr(int(byte_str, 2)))
-        except:
+        except ValueError:   # not reachable for 8-bit groups of +/-1; kept as a safe fallback
             chars.append('.')
     return ''.join(chars)
 
@@ -153,11 +154,10 @@ for angle in angles_deg:
     rx1_jam = np.sqrt(rx1_jammer_strength) * jammer_wave * carrier
     rx2_jam = np.sqrt(rx2_jammer_strength) * jammer_wave * np.exp(1j * delta_phase_jam) * carrier
 
-    #bf AoA
-    rx1_bf_spoof = np.sqrt(2.0 * rx1_spoof_strength) * tx_sym_spoof * carrier
-    rx2_bf_spoof = np.sqrt(2.0 * rx2_spoof_strength) * tx_sym_spoof * carrier * np.exp(1j * delta_phase_sat)
-    rx1_bf_jam = np.sqrt(rx1_jammer_strength) * jammer_wave * carrier
-    rx2_bf_jam = np.sqrt(rx2_jammer_strength) * jammer_wave * np.exp(1j * delta_phase_sat) * carrier
+    # FIX (P3 review): removed the "bf AoA" signals. They rebuilt the spoofer and jammer with the
+    # satellite's phase (delta_phase_sat), so the AoA computed from them matched the clean arc by
+    # construction, not because of beamforming. A 2-antenna beamformer outputs one channel, so there
+    # is no AoA to measure after it. AoA is now measured on the real two-antenna mixtures below.
 
 
     # Create composite environmental wave mixtures
@@ -165,11 +165,6 @@ for angle in angles_deg:
     rx2_spoofed = rx2_clean + rx2_spoof
     rx1_jammed = rx1_clean + rx1_jam
     rx2_jammed = rx2_clean + rx2_jam
-
-    rx1_bf_spoof = rx1_clean + rx1_bf_spoof
-    rx2_bf_spoof += rx2_clean
-    rx1_bf_jam += rx1_clean
-    rx2_bf_jam += rx2_clean
 
     # Dynamic Tracking Loop Oscillator Reference Phase Channels
     if rx1_spoof_strength > rx1_signal_strength:
@@ -179,11 +174,8 @@ for angle in angles_deg:
 
     # Calculate spatial Angle of Arrival tracking curves
     aoa_clean = calc_aoa(rx1_clean, rx2_clean)
-    #aoa_spoofed = calc_aoa(rx1_spoofed, rx2_spoofed)
-    #aoa_jammed = calc_aoa(rx1_jammed, rx2_jammed)
-
-    aoa_spoofed = calc_aoa(rx1_bf_spoof, rx2_bf_spoof)
-    aoa_jammed = calc_aoa(rx1_bf_jam, rx2_bf_jam)
+    aoa_spoofed = calc_aoa(rx1_spoofed, rx2_spoofed)
+    aoa_jammed = calc_aoa(rx1_jammed, rx2_jammed)
     
     # Append results to the DataFrame
     iter_df = pd.DataFrame([{'Angle': angle, 'AoA_Clean': aoa_clean, 'AoA_Spoofed': aoa_spoofed, 'AoA_Jammed': aoa_jammed}])
@@ -228,11 +220,13 @@ for angle in angles_deg:
     bits_bf_spoofed = demodulate_signal(rx_spoof_beamformed, carrier, channel_phase=0.0)
     bits_bf_jammed  = demodulate_signal(rx_jam_beamformed, carrier, channel_phase=0.0)
 
+    # FIX (P3 review): the beamformer output is ONE channel, so divide by len(bits_true), not
+    # 2*len(bits_true); and the jammed history now stores err_bf_jam (it stored err_bf_spoof before).
     err_bf_spoof = np.sum(bits_bf_spoofed != bits_true)
-    bf_spoof_hist.append((err_bf_spoof / total_bits_tested) * 100)
+    bf_spoof_hist.append((err_bf_spoof / len(bits_true)) * 100)
 
     err_bf_jam = np.sum(bits_bf_jammed != bits_true)
-    bf_jam_hist.append((err_bf_spoof / total_bits_tested) * 100)
+    bf_jam_hist.append((err_bf_jam / len(bits_true)) * 100)
 
     # Move the jammer closer to receiver to simulate being mounted on a truck or drone
     # Assuming that the jammer is moving straight at the receiver doesn't change anything interesting
@@ -286,7 +280,7 @@ plt.subplot(1, 2, 2)
 
 plt.plot(angles_plot, ber_clean_plot, color='green', linewidth=2.5, label='Clean Channel BER')
 #plt.plot(angles_plot, np.array(bf_spoof_hist)[:num_steps], color='orange', linestyle='--', linewidth=2, label='Spoofed Channel BER')
-plt.plot(angles_plot, np.array(bf_jam_hist)[:num_steps], color='red', alpha=0.8, label='Jammed Channel BER')
+plt.plot(angles_plot, np.array(bf_jam_hist)[:num_steps], color='red', alpha=0.8, label='Jammed BER after MVDR')
 
 #plt.plot(angles_plot, np.array(rx1_hist)[:num_steps], color='blue', linewidth=2.5, label='Receiver 1 BER')
 #plt.plot(angles_plot, np.array(rx2_hist)[:num_steps], color='purple', linewidth=2.5, label='Receiver 2 BER')
@@ -299,4 +293,7 @@ plt.grid(True, alpha=0.3)
 plt.legend(loc='upper right')
 
 plt.tight_layout()
+# Save the figure so it can be regenerated without a display (report figure; see README)
+os.makedirs('figures', exist_ok=True)
+plt.savefig('figures/testbed_aoa_ber.png', dpi=200, bbox_inches='tight')
 plt.show()
